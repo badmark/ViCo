@@ -60,6 +60,7 @@ trap cleanup_exit SIGINT SIGTERM
 
 # --- 4. HARDWARE DETECTION ENGINE ---
 
+
 detect_hardware() {
     # If manually set to CPU, return
     if [ "$CFG_HW" == "cpu" ]; then return; fi
@@ -67,31 +68,49 @@ detect_hardware() {
     local ffmpeg_encoders
     ffmpeg_encoders=$(ffmpeg -hide_banner -encoders 2>/dev/null)
     
-    # 1. NVIDIA
+    # 1. NVIDIA: Check for nvenc encoder OR nvidia-smi (driver present)
     if echo "$ffmpeg_encoders" | grep -q "nvenc"; then
-        if command -v nvidia-smi &> /dev/null; then
-            CFG_HW="nvenc"
-            return
-        fi
+        CFG_HW="nvenc"
+    elif command -v nvidia-smi &> /dev/null; then
+        # Driver is present, try to use hardware
+        CFG_HW="nvenc"
     fi
 
     # 2. Intel QSV
-    # Strictly check for Intel Vendor ID (0x8086) to avoid AMD conflicts
-    local intel_card=""
-    for dev in /sys/class/drm/renderD*; do
-        if [ -e "$dev/device/vendor" ] && grep -q "0x8086" "$dev/device/vendor"; then
-            intel_card="/dev/dri/$(basename "$dev")"
-            break
-        fi
-    done
-
-    if [ -n "$intel_card" ] && echo "$ffmpeg_encoders" | grep -q "qsv"; then
+    # Check for qsv encoder explicitly. 
+    # Also check for iHD driver or i915 module to cover cases where render nodes 
+    # might be missing or vendor file not readable, but hardware is available.
+    if echo "$ffmpeg_encoders" | grep -q "qsv"; then
         CFG_HW="qsv"
-        HW_DEVICE="$intel_card"
+        # Try to find the render device for QSV (iHD or i915)
+        local render_node=""
+        # Look for standard render nodes (D128+) or fallback to default
+        for dev in /dev/dri/renderD* /dev/dri/card0; do
+            if [ -e "$dev" ]; then
+                render_node="$dev"
+                break
+            fi
+        done
+        [ -z "$render_node" ] && render_node="/dev/dri/renderD128"
+        HW_DEVICE="$render_node"
         return
     fi
 
-    # 3. VAAPI (AMD / Intel fallback)
+    # Check for Intel iHD driver or i915 module as a fallback indicator for Intel GPU
+    if [ -d "/sys/module/iHD" ] || [ -d "/sys/module/i915" ]; then
+        # Ensure we have a render node to pass to ffmpeg
+        local render_node=""
+        for dev in /dev/dri/renderD* /dev/dri/card0; do
+            if [ -e "$dev" ]; then
+                render_node="$dev"
+                break
+            fi
+        done
+        [ -z "$render_node" ] && render_node="/dev/dri/renderD128"
+        HW_DEVICE="$render_node"
+    fi
+
+    # 3. VAAPI (AMD / Intel fallback if QSV not available but VAAPI encoder exists)
     if echo "$ffmpeg_encoders" | grep -q "vaapi"; then
         # Find first valid render node
         local render_node=""
@@ -109,6 +128,8 @@ detect_hardware() {
     # Fallback
     CFG_HW="cpu"
 }
+
+
 
 # --- 5. DEPENDENCY CHECK ---
 
