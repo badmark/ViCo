@@ -38,6 +38,7 @@ CFG_HTML="false"       # 'true' or 'false'
 
 # Internal Global Variables
 STATS_TOTAL=0
+STATS_SKIPPED=0
 STATS_START=0
 CURRENT_TEMP=""
 REPORT_DATA=()
@@ -292,6 +293,19 @@ process_video_file() {
 
     local start_size=$(stat -c%s "$input_file")
 
+    # 1b. Probe resolution - skip if already within target parameters (+/-10%)
+    local probe_h
+    probe_h=$(ffprobe -v error -select_streams v:0 -show_entries stream=height -of default=noprint_wrappers=1:nokey=1 "$input_file" < /dev/null 2>/dev/null)
+    local target_h="$CFG_RES"
+    if [ -n "$probe_h" ] && [ -n "$target_h" ]; then
+        # Skip when the current height is within 10% of the configured resolution
+        if awk "BEGIN { exit !(($probe_h >= 0.90 * $target_h) && ($probe_h <= 1.10 * $target_h)) }"; then
+            echo "    > Within required parameters: ${probe_h}p is within 10% of target ${target_h}p. Skipping."
+            STATS_SKIPPED=$((STATS_SKIPPED + 1))
+            return
+        fi
+    fi
+
     # 2. Subtitles (Optional)
     if [ "$CFG_SUBS" == "true" ]; then
         # Check for embedded subs
@@ -481,6 +495,9 @@ EOF
     echo "========================================"
     echo " Finished."
     printf " Files:    %d\n" "$STATS_TOTAL"
+    if [ "$STATS_SKIPPED" -gt 0 ]; then
+        printf " Skipped:  %d (already within target parameters)\n" "$STATS_SKIPPED"
+    fi
     printf " Time:     %02d:%02d:%02d\n" $h $m $s
     if [ "$CFG_HTML" == "true" ]; then echo " Report:   $r_path"; fi
     echo "========================================"
@@ -488,7 +505,7 @@ EOF
 
 # --- 8. ENTRY POINT ---
 
-check_deps
+check_dependencies
 
 # Arg Parsing
 FORCE_MENU=false
