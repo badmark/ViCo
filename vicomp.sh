@@ -142,12 +142,25 @@ check_dependencies() {
 
     if [ ${#missing[@]} -gt 0 ]; then
         echo "Missing dependencies: ${missing[*]}"
+        # ffprobe ships inside the ffmpeg package on all distros - map it so we
+        # never ask apt/dnf/pacman for a nonexistent "ffprobe" package, which
+        # aborts the whole install (e.g. "E: Unable to locate package ffprobe")
+        local pkgs=()
+        for m in "${missing[@]}"; do
+            local pkg="$m"
+            [ "$m" == "ffprobe" ] && pkg="ffmpeg"
+            local dup=false
+            for p in "${pkgs[@]}"; do
+                [ "$p" == "$pkg" ] && dup=true
+            done
+            [ "$dup" == "false" ] && pkgs+=("$pkg")
+        done
         if [ -f /etc/os-release ]; then
             . /etc/os-release
             case "$ID" in
-                ubuntu|debian|pop|kali) sudo apt-get update && sudo apt-get install -y "${missing[@]}" ;;
-                fedora|centos|rhel)     sudo dnf install -y "${missing[@]}" ;;
-                arch|manjaro)           sudo pacman -S --noconfirm "${missing[@]}" ;;
+                ubuntu|debian|pop|kali) sudo apt-get update && sudo apt-get install -y "${pkgs[@]}" ;;
+                fedora|centos|rhel)     sudo dnf install -y "${pkgs[@]}" ;;
+                arch|manjaro)           sudo pacman -S --noconfirm "${pkgs[@]}" ;;
                 *) echo "Install manually."; exit 1 ;;
             esac
         else
@@ -392,6 +405,22 @@ process_video_file() {
     fi
     
     local ret=${PIPESTATUS[0]}
+
+    # --- Hardware failure handling ---
+    # If ffmpeg failed while a hardware encoder was in use, the detected
+    # hardware is unusable: stop the whole process and show the full error.
+    if [ $ret -ne 0 ] && [ "$CFG_HW" != "cpu" ]; then
+        echo ""
+        echo "!!! Error using detected hardware ('$CFG_HW'). Stopping process. !!!"
+        echo "--- Full error output ---"
+        cat "$log_file"
+        echo "-------------------------"
+        echo "Stopped after $STATS_TOTAL file(s) processed."
+        rm -f "$log_file"
+        [ -f "$temp_file" ] && rm "$temp_file"
+        CURRENT_TEMP=""
+        exit 1
+    fi
 
     # --- Stats & Cleanup ---
     local fps=$(grep -oE "fps=[[:space:]]*[0-9.]+" "$log_file" | tail -1 | sed 's/fps=//' | tr -d ' ')
