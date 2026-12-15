@@ -61,6 +61,39 @@ trap cleanup_exit SIGINT SIGTERM
 
 # --- 4. HARDWARE DETECTION ENGINE ---
 
+# Verify a hardware path actually works by running a tiny 1-frame encode
+# through it. ffmpeg -encoders only proves the encoder was compiled in, not
+# that the GPU/driver is present and usable, so probe before committing.
+probe_hardware() {
+    local hw="$1"
+    local cmd=()
+
+    case "$hw" in
+        nvenc)
+            cmd=(timeout 15s ffmpeg -hide_banner -v error -hwaccel cuda -hwaccel_output_format cuda
+                 -f lavfi -i "testsrc2=size=64x64:rate=1" -frames:v 1
+                 -c:v h264_nvenc -f null -)
+            ;;
+        qsv)
+            # Mirror the runtime QSV setup: VAAPI device + qsv on top of it
+            cmd=(env LIBVA_DRIVER_NAME=iHD timeout 15s ffmpeg -hide_banner -v error
+                 -init_hw_device "vaapi=va:$HW_DEVICE" -init_hw_device "qsv=hw@va" -filter_hw_device "hw"
+                 -f lavfi -i "testsrc2=size=64x64:rate=1" -frames:v 1
+                 -vf "format=nv12,hwupload=extra_hw_frames=64,format=qsv"
+                 -c:v h264_qsv -f null -)
+            ;;
+        vaapi)
+            cmd=(timeout 15s ffmpeg -hide_banner -v error -vaapi_device "$HW_DEVICE"
+                 -f lavfi -i "testsrc2=size=64x64:rate=1" -frames:v 1
+                 -vf "format=nv12,hwupload" -c:v h264_vaapi -f null -)
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+
+    "${cmd[@]}" >/dev/null 2>&1
+}
 
 detect_hardware() {
     # If manually set to CPU, return
@@ -68,66 +101,45 @@ detect_hardware() {
 
     local ffmpeg_encoders
     ffmpeg_encoders=$(ffmpeg -hide_banner -encoders 2>/dev/null)
-    
-    # 1. NVIDIA: Check for nvenc encoder OR nvidia-smi (driver present)
-    if echo "$ffmpeg_encoders" | grep -q "nvenc"; then
-        CFG_HW="nvenc"
-    elif command -v nvidia-smi &> /dev/null; then
-        # Driver is present, try to use hardware
-        CFG_HW="nvenc"
-    fi
 
-    # 2. Intel QSV
-    # Check for qsv encoder explicitly. 
-    # Also check for iHD driver or i915 module to cover cases where render nodes 
-    # might be missing or vendor file not readable, but hardware is available.
-    if echo "$ffmpeg_encoders" | grep -q "qsv"; then
-        CFG_HW="qsv"
-        # Try to find the render device for QSV (iHD or i915)
-        local render_node=""
-        # Look for standard render nodes (D128+) or fallback to default
-        for dev in /dev/dri/renderD* /dev/dri/card0; do
-            if [ -e "$dev" ]; then
-                render_node="$dev"
-                break
-            fi
-        done
-        [ -z "$render_node" ] && render_node="/dev/dri/renderD128"
-        HW_DEVICE="$render_node"
-        return
-    fi
-
-    # Check for Intel iHD driver or i915 module as a fallback indicator for Intel GPU
-    if [ -d "/sys/module/iHD" ] || [ -d "/sys/module/i915" ]; then
-        # Ensure we have a render node to pass to ffmpeg
-        local render_node=""
-        for dev in /dev/dri/renderD* /dev/dri/card0; do
-            if [ -e "$dev" ]; then
-                render_node="$dev"
-                break
-            fi
-        done
-        [ -z "$render_node" ] && render_node="/dev/dri/renderD128"
-        HW_DEVICE="$render_node"
-    fi
-
-    # 3. VAAPI (AMD / Intel fallback if QSV not available but VAAPI encoder exists)
-    if echo "$ffmpeg_encoders" | grep -q "vaapi"; then
-        # Find first valid render node
-        local render_node=""
-        if ls /dev/dri/renderD* 1> /dev/null 2>&1; then
-            render_node=$(ls /dev/dri/renderD* | head -n 1)
+    # Find a DRM render node for the VAAPI/QSV paths
+    local render_node=""
+    for dev in /dev/dri/renderD* /dev/dri/card0; do
+        if [ -e "$dev" ]; then
+            render_node="$dev"
+            break
         fi
-        
-        if [ -n "$render_node" ]; then
-            CFG_HW="vaapi"
+    done
+    [ -z "$render_node" ] && render_node="/dev/dri/renderD128"
+
+    # Candidates in preference order. Having an encoder compiled into ffmpeg
+    # doesn't mean the hardware exists (e.g. a qsv encoder on an AMD-only
+    # machine), so each candidate is probed with a real 1-frame encode and
+    # we fall through to the next one on failure.
+    local candidates=()
+    if echo "$ffmpeg_encoders" | grep -q "nvenc"; then candidates+=("nvenc"); fi
+    if echo "$ffmpeg_encoders" | grep -q "qsv";  then candidates+=("qsv"); fi
+    if echo "$ffmpeg_encoders" | grep -q "vaapi"; then candidates+=("vaapi"); fi
+
+    for hw in "${candidates[@]}"; do
+        if [ "$hw" == "nvenc" ]; then
+            if probe_hardware "nvenc"; then
+                CFG_HW="nvenc"
+                return
+            fi
+        else
             HW_DEVICE="$render_node"
-            return
+            if probe_hardware "$hw"; then
+                CFG_HW="$hw"
+                return
+            fi
         fi
-    fi
+    done
 
-    # Fallback
+    # Nothing usable - fall back to CPU
+    echo "No usable hardware encoder detected - falling back to CPU."
     CFG_HW="cpu"
+    HW_DEVICE=""
 }
 
 
