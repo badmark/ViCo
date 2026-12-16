@@ -9,7 +9,7 @@
   1. **NVIDIA NVENC**
   2. **Intel QSV (Quick Sync Video)** - *Uses explicit `iHD` driver handling.*
   3. **VAAPI (Intel/AMD Generic)**
-  4. **CPU (Software Fallback)**
+  * If no hardware encoder can be initialized, ViCo stops with full diagnostics instead of silently falling back to CPU. Use `--no-hw` (or **Force CPU** in the menu) to explicitly run software encoding.
 * **Robust Path Handling:** Safely handles filenames with spaces, special characters, and executes reliably even if the shell environment is unstable.
 * **Smart Audio:** * **Default:** Copies audio streams bit-for-bit (no quality loss). 
     * **Downmix:** Optional mode to re-encode and downmix multi-channel audio to Stereo AAC.

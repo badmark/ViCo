@@ -42,6 +42,10 @@ STATS_SKIPPED=0
 STATS_START=0
 CURRENT_TEMP=""
 REPORT_DATA=()
+HW_DEVICE=""
+HW_LIBVA_DRIVER=""
+HW_QSV_MODE=""
+HW_PROBE_LAST_ERR=""
 
 # --- 3. CLEANUP & TRAPS ---
 
@@ -61,85 +65,184 @@ trap cleanup_exit SIGINT SIGTERM
 
 # --- 4. HARDWARE DETECTION ENGINE ---
 
+# Return the FFmpeg video encoder name for a given hardware backend and CFG_CODEC
+get_hw_encoder_name() {
+    local hw="$1"
+    case "$hw" in
+        nvenc)
+            [ "$CFG_CODEC" == "265" ] && echo "hevc_nvenc" || echo "h264_nvenc"
+            ;;
+        qsv)
+            [ "$CFG_CODEC" == "265" ] && echo "hevc_qsv" || echo "h264_qsv"
+            ;;
+        vaapi)
+            [ "$CFG_CODEC" == "265" ] && echo "hevc_vaapi" || echo "h264_vaapi"
+            ;;
+        *)
+            echo ""
+            ;;
+    esac
+}
+
 # Verify a hardware path actually works by running a tiny 1-frame encode
 # through it. ffmpeg -encoders only proves the encoder was compiled in, not
 # that the GPU/driver is present and usable, so probe before committing.
+# Captures stderr into HW_PROBE_LAST_ERR for diagnostics if all probes fail.
 probe_hardware() {
     local hw="$1"
+    local dev="${2:-}"
+    local driver="${3:-}"
+    local qsv_mode="${4:-vaapi}"
+    local v_enc
+    v_enc=$(get_hw_encoder_name "$hw")
     local cmd=()
 
     case "$hw" in
         nvenc)
             cmd=(timeout 15s ffmpeg -hide_banner -v error -hwaccel cuda -hwaccel_output_format cuda
                  -f lavfi -i "testsrc2=size=64x64:rate=1" -frames:v 1
-                 -c:v h264_nvenc -f null -)
+                 -c:v "$v_enc" -f null -)
             ;;
         qsv)
-            # Mirror the runtime QSV setup: VAAPI device + qsv on top of it
-            cmd=(env LIBVA_DRIVER_NAME=iHD timeout 15s ffmpeg -hide_banner -v error
-                 -init_hw_device "vaapi=va:$HW_DEVICE" -init_hw_device "qsv=hw@va" -filter_hw_device "hw"
+            local init_args=()
+            if [ "$qsv_mode" == "direct" ]; then
+                init_args=(-init_hw_device "qsv=hw,child_device=$dev" -filter_hw_device "hw")
+            else
+                init_args=(-init_hw_device "vaapi=va:$dev" -init_hw_device "qsv=hw@va" -filter_hw_device "hw")
+            fi
+            cmd=(timeout 15s ffmpeg -hide_banner -v error
+                 "${init_args[@]}"
                  -f lavfi -i "testsrc2=size=64x64:rate=1" -frames:v 1
                  -vf "format=nv12,hwupload=extra_hw_frames=64,format=qsv"
-                 -c:v h264_qsv -f null -)
+                 -c:v "$v_enc" -f null -)
+            if [ -n "$driver" ]; then
+                cmd=(env "LIBVA_DRIVER_NAME=$driver" "${cmd[@]}")
+            fi
             ;;
         vaapi)
-            cmd=(timeout 15s ffmpeg -hide_banner -v error -vaapi_device "$HW_DEVICE"
+            cmd=(timeout 15s ffmpeg -hide_banner -v error -vaapi_device "$dev"
                  -f lavfi -i "testsrc2=size=64x64:rate=1" -frames:v 1
-                 -vf "format=nv12,hwupload" -c:v h264_vaapi -f null -)
+                 -vf "format=nv12,hwupload" -c:v "$v_enc" -f null -)
+            if [ -n "$driver" ]; then
+                cmd=(env "LIBVA_DRIVER_NAME=$driver" "${cmd[@]}")
+            fi
             ;;
         *)
+            HW_PROBE_LAST_ERR="Unsupported hardware backend: $hw"
             return 1
             ;;
     esac
 
-    "${cmd[@]}" >/dev/null 2>&1
+    HW_PROBE_LAST_ERR=$("${cmd[@]}" 2>&1 >/dev/null)
+    return $?
 }
 
 detect_hardware() {
-    # If manually set to CPU, return
+    # If manually set to CPU (--no-hw or Force CPU in menu), skip hardware detection
     if [ "$CFG_HW" == "cpu" ]; then return; fi
 
     local ffmpeg_encoders
     ffmpeg_encoders=$(ffmpeg -hide_banner -encoders 2>/dev/null)
 
-    # Find a DRM render node for the VAAPI/QSV paths
-    local render_node=""
-    for dev in /dev/dri/renderD* /dev/dri/card0; do
+    # Collect all available DRM render nodes (a system with multiple GPUs may
+    # expose the Intel iGPU on renderD129 instead of renderD128).
+    local render_nodes=()
+    local dev
+    for dev in /dev/dri/renderD*; do
         if [ -e "$dev" ]; then
-            render_node="$dev"
-            break
+            render_nodes+=("$dev")
         fi
     done
-    [ -z "$render_node" ] && render_node="/dev/dri/renderD128"
+    if [ ${#render_nodes[@]} -eq 0 ] && [ -e "/dev/dri/card0" ]; then
+        render_nodes+=("/dev/dri/card0")
+    fi
 
-    # Candidates in preference order. Having an encoder compiled into ffmpeg
-    # doesn't mean the hardware exists (e.g. a qsv encoder on an AMD-only
-    # machine), so each candidate is probed with a real 1-frame encode and
-    # we fall through to the next one on failure.
+    # Build candidate list in preference order, checking that the target codec's
+    # encoder (H.264 or H.265) is actually compiled into ffmpeg.
     local candidates=()
-    if echo "$ffmpeg_encoders" | grep -q "nvenc"; then candidates+=("nvenc"); fi
-    if echo "$ffmpeg_encoders" | grep -q "qsv";  then candidates+=("qsv"); fi
-    if echo "$ffmpeg_encoders" | grep -q "vaapi"; then candidates+=("vaapi"); fi
+    local requested_hw="$CFG_HW"
+    local hw v_enc
+    for hw in nvenc qsv vaapi; do
+        if [ "$requested_hw" != "auto" ] && [ "$requested_hw" != "$hw" ]; then
+            continue
+        fi
+        v_enc=$(get_hw_encoder_name "$hw")
+        if echo "$ffmpeg_encoders" | grep -qw "$v_enc"; then
+            candidates+=("$hw")
+        fi
+    done
+
+    local probe_errors=()
 
     for hw in "${candidates[@]}"; do
         if [ "$hw" == "nvenc" ]; then
             if probe_hardware "nvenc"; then
                 CFG_HW="nvenc"
+                HW_DEVICE=""
+                HW_LIBVA_DRIVER=""
+                HW_QSV_MODE=""
                 return
             fi
-        else
-            HW_DEVICE="$render_node"
-            if probe_hardware "$hw"; then
-                CFG_HW="$hw"
-                return
+            probe_errors+=("  [nvenc] ${HW_PROBE_LAST_ERR:-probe failed}")
+        elif [ "$hw" == "qsv" ]; then
+            if [ ${#render_nodes[@]} -eq 0 ]; then
+                probe_errors+=("  [qsv] no DRM render node found under /dev/dri/")
+                continue
             fi
+            for dev in "${render_nodes[@]}"; do
+                local qmode drv
+                for qmode in direct vaapi; do
+                    for drv in "iHD" ""; do
+                        if probe_hardware "qsv" "$dev" "$drv" "$qmode"; then
+                            CFG_HW="qsv"
+                            HW_DEVICE="$dev"
+                            HW_LIBVA_DRIVER="$drv"
+                            HW_QSV_MODE="$qmode"
+                            return
+                        fi
+                        local drv_lbl="${drv:-auto}"
+                        probe_errors+=("  [qsv:$qmode dev=$dev driver=$drv_lbl] ${HW_PROBE_LAST_ERR:-probe failed}")
+                    done
+                done
+            done
+        elif [ "$hw" == "vaapi" ]; then
+            if [ ${#render_nodes[@]} -eq 0 ]; then
+                probe_errors+=("  [vaapi] no DRM render node found under /dev/dri/")
+                continue
+            fi
+            for dev in "${render_nodes[@]}"; do
+                local drv
+                for drv in "" "iHD"; do
+                    if probe_hardware "vaapi" "$dev" "$drv"; then
+                        CFG_HW="vaapi"
+                        HW_DEVICE="$dev"
+                        HW_LIBVA_DRIVER="$drv"
+                        HW_QSV_MODE=""
+                        return
+                    fi
+                    local drv_lbl="${drv:-auto}"
+                    probe_errors+=("  [vaapi dev=$dev driver=$drv_lbl] ${HW_PROBE_LAST_ERR:-probe failed}")
+                done
+            done
         fi
     done
 
-    # Nothing usable - fall back to CPU
-    echo "No usable hardware encoder detected - falling back to CPU."
-    CFG_HW="cpu"
-    HW_DEVICE=""
+    # Hardware encoding was requested/expected, but no hardware encoder works.
+    # Stop immediately and print full diagnostics instead of silently falling back to CPU.
+    echo "" >&2
+    echo "!!! ERROR: Unable to initialize any hardware video encoder (H.$CFG_CODEC). Stopping. !!!" >&2
+    if [ ${#candidates[@]} -eq 0 ]; then
+        echo "No supported hardware encoders (nvenc/qsv/vaapi) for H.$CFG_CODEC were found in ffmpeg." >&2
+    else
+        echo "--- Hardware probe diagnostics ---" >&2
+        local err_line
+        for err_line in "${probe_errors[@]}"; do
+            echo "$err_line" >&2
+        done
+        echo "----------------------------------" >&2
+    fi
+    echo "If you want to run software (CPU) encoding instead, pass --no-hw (or select 'Force CPU' in the menu)." >&2
+    exit 1
 }
 
 
@@ -360,8 +463,12 @@ process_video_file() {
         video_args+=("-c:v" "$v_enc" "-preset" "p4" "-cq" "$CFG_CRF" "-vf" "$scale_filter")
 
     elif [ "$CFG_HW" == "qsv" ]; then
-        # QSV specific environment + device init
-        cmd_args+=("-init_hw_device" "vaapi=va:$HW_DEVICE" "-init_hw_device" "qsv=hw@va" "-filter_hw_device" "hw")
+        # QSV device init (matching the mode that passed probe_hardware)
+        if [ "$HW_QSV_MODE" == "direct" ]; then
+            cmd_args+=("-init_hw_device" "qsv=hw,child_device=$HW_DEVICE" "-filter_hw_device" "hw")
+        else
+            cmd_args+=("-init_hw_device" "vaapi=va:$HW_DEVICE" "-init_hw_device" "qsv=hw@va" "-filter_hw_device" "hw")
+        fi
         local v_enc="h${CFG_CODEC}_qsv"
         [ "$CFG_CODEC" == "265" ] && v_enc="hevc_qsv"
         # QSV filter chain
@@ -409,9 +516,9 @@ process_video_file() {
     
     local log_file=$(mktemp)
     
-    # Execute with environment var if QSV
-    if [ "$CFG_HW" == "qsv" ]; then
-        env LIBVA_DRIVER_NAME=iHD "${full_cmd[@]}" 2>&1 | tee "$log_file"
+    # Execute with detected LIBVA_DRIVER_NAME when needed (QSV / VAAPI)
+    if [ -n "$HW_LIBVA_DRIVER" ]; then
+        env "LIBVA_DRIVER_NAME=$HW_LIBVA_DRIVER" "${full_cmd[@]}" 2>&1 | tee "$log_file"
     else
         "${full_cmd[@]}" 2>&1 | tee "$log_file"
     fi
@@ -486,7 +593,11 @@ run_batch() {
     # Detect HW
     detect_hardware
     echo "Target: $CFG_DIR"
-    echo "HW:     $CFG_HW"
+    if [ -n "$HW_DEVICE" ]; then
+        echo "HW:     $CFG_HW (device=$HW_DEVICE${HW_QSV_MODE:+, mode=$HW_QSV_MODE}${HW_LIBVA_DRIVER:+, driver=$HW_LIBVA_DRIVER})"
+    else
+        echo "HW:     $CFG_HW"
+    fi
     
     STATS_START=$SECONDS
     TOTAL_BYTES_SAVED=0
@@ -509,10 +620,11 @@ EOF
 
     # Loop safely using FD 9
     while IFS= read -r -d '' -u 9 f; do
+        local prev_report_len=${#REPORT_DATA[@]}
         process_video_file "$f"
         
-        # Update HTML incrementally
-        if [ "$CFG_HTML" == "true" ] && [ ${#REPORT_DATA[@]} -gt 0 ]; then
+        # Update HTML incrementally only when a new row was recorded
+        if [ "$CFG_HTML" == "true" ] && [ ${#REPORT_DATA[@]} -gt $prev_report_len ]; then
             # Append latest row to file
             echo "${REPORT_DATA[-1]}" >> "$r_path"
         fi
