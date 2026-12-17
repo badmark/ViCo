@@ -35,17 +35,26 @@ CFG_SUBS="false"       # 'true' or 'false'
 CFG_OVERWRITE="true"   # 'true' or 'false'
 CFG_RECURSIVE="true"   # 'true' or 'false'
 CFG_HTML="false"       # 'true' or 'false'
+CFG_DEBUG="false"      # 'true' or 'false'
 
 # Internal Global Variables
+STATS_QUEUE_TOTAL=0
 STATS_TOTAL=0
+STATS_ENCODED=0
 STATS_SKIPPED=0
+STATS_FAILED=0
 STATS_START=0
+TOTAL_BYTES_BEFORE=0
+TOTAL_BYTES_AFTER=0
+TOTAL_BYTES_SAVED=0
 CURRENT_TEMP=""
 REPORT_DATA=()
 HW_DEVICE=""
 HW_LIBVA_DRIVER=""
 HW_QSV_MODE=""
 HW_PROBE_LAST_ERR=""
+PROFILE_DIR="${VICO_PROFILE_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/vico/profiles}"
+ACTIVE_PROFILE=""
 
 # --- 3. CLEANUP & TRAPS ---
 
@@ -297,6 +306,196 @@ check_dependencies() {
     fi
 }
 
+# --- 5b. USAGE & SETTINGS PROFILES ---
+
+usage() {
+    cat <<EOF
+Usage: $(basename "$0") [FLAGS] [DIRECTORY] [CRF]
+
+Flags:
+  -h, --help                Show this help message
+  --menu                    Launch interactive TUI menu
+  -r, --res VAL             Max vertical resolution (480, 720, 1080, 2160; never upscales)
+  -c, --codec VAL           Video codec: 264 (H.264) or 265 (H.265)
+  --no-hw                   Force software CPU encoding
+  --downmix                 Downmix audio to Stereo AAC (default: copy)
+  --no-recursive            Process only the target folder
+  --html                    Generate live HTML report (vico_report.html)
+  --debug                   Show verbose target/hardware/libva diagnostic output
+  -k, --keep                Keep original files (save as *_optimized.mp4)
+  -s, --subs                Download subtitles if missing
+  -p, --profile NAME        Load a saved settings profile
+  --save-profile NAME       Save current settings as a profile
+  --list-profiles           List saved settings profiles
+  --delete-profile NAME     Delete a saved settings profile
+EOF
+    exit 0
+}
+
+validate_profile_name() {
+    local name="$1"
+    [[ -n "$name" && "$name" =~ ^[A-Za-z0-9._-]+$ ]]
+}
+
+save_profile() {
+    local name="$1"
+    if ! validate_profile_name "$name"; then
+        echo "Error: Invalid profile name '$name'. Use only letters, numbers, '.', '_', or '-'." >&2
+        return 1
+    fi
+    mkdir -p "$PROFILE_DIR" || return 1
+    local pfile="$PROFILE_DIR/${name}.profile"
+    cat <<EOF > "$pfile"
+CFG_RES=$CFG_RES
+CFG_CODEC=$CFG_CODEC
+CFG_CRF=$CFG_CRF
+CFG_AUDIO=$CFG_AUDIO
+CFG_HW=$CFG_HW
+CFG_SUBS=$CFG_SUBS
+CFG_OVERWRITE=$CFG_OVERWRITE
+CFG_RECURSIVE=$CFG_RECURSIVE
+CFG_HTML=$CFG_HTML
+EOF
+    ACTIVE_PROFILE="$name"
+    return 0
+}
+
+load_profile() {
+    local name="$1"
+    if ! validate_profile_name "$name"; then
+        echo "Error: Invalid profile name '$name'." >&2
+        return 1
+    fi
+    local pfile="$PROFILE_DIR/${name}.profile"
+    if [ ! -f "$pfile" ]; then
+        echo "Error: Profile '$name' not found in $PROFILE_DIR." >&2
+        return 1
+    fi
+    local key val
+    while IFS='=' read -r key val; do
+        case "$key" in
+            CFG_RES)       CFG_RES="$val" ;;
+            CFG_CODEC)     CFG_CODEC="$val" ;;
+            CFG_CRF)       CFG_CRF="$val" ;;
+            CFG_AUDIO)     CFG_AUDIO="$val" ;;
+            CFG_HW)        CFG_HW="$val" ;;
+            CFG_SUBS)      CFG_SUBS="$val" ;;
+            CFG_OVERWRITE) CFG_OVERWRITE="$val" ;;
+            CFG_RECURSIVE) CFG_RECURSIVE="$val" ;;
+            CFG_HTML)      CFG_HTML="$val" ;;
+        esac
+    done < "$pfile"
+    ACTIVE_PROFILE="$name"
+    return 0
+}
+
+delete_profile() {
+    local name="$1"
+    if ! validate_profile_name "$name"; then
+        echo "Error: Invalid profile name '$name'." >&2
+        return 1
+    fi
+    local pfile="$PROFILE_DIR/${name}.profile"
+    if [ ! -f "$pfile" ]; then
+        echo "Error: Profile '$name' not found." >&2
+        return 1
+    fi
+    rm -f "$pfile" || return 1
+    [ "$ACTIVE_PROFILE" == "$name" ] && ACTIVE_PROFILE=""
+    return 0
+}
+
+list_profiles() {
+    if [ ! -d "$PROFILE_DIR" ]; then
+        echo "No profiles saved yet ($PROFILE_DIR)."
+        return 0
+    fi
+    local found=false
+    local pfile
+    for pfile in "$PROFILE_DIR"/*.profile; do
+        [ -f "$pfile" ] || continue
+        found=true
+        local pname
+        pname=$(basename "$pfile" .profile)
+        local summary
+        summary=$(tr '\n' ' ' < "$pfile" | sed 's/CFG_//g; s/ $//')
+        echo "  $pname: $summary"
+    done
+    if [ "$found" == "false" ]; then
+        echo "No profiles saved yet ($PROFILE_DIR)."
+    fi
+}
+
+manage_profiles_menu() {
+    while true; do
+        local p_choice
+        p_choice=$(dialog --stdout --clear --backtitle "ViCo - Video Compressor" \
+            --title "Settings Profiles" \
+            --menu "Profile directory: $PROFILE_DIR" 15 65 5 \
+            "1" "Load Profile" \
+            "2" "Save Current Settings as Profile" \
+            "3" "Delete Profile" \
+            "0" "Back to Main Menu") || return
+
+        case "$p_choice" in
+            1)
+                local items=()
+                local pfile
+                if [ -d "$PROFILE_DIR" ]; then
+                    for pfile in "$PROFILE_DIR"/*.profile; do
+                        [ -f "$pfile" ] || continue
+                        local pname desc
+                        pname=$(basename "$pfile" .profile)
+                        desc=$(awk -F= '/^CFG_RES=/{r=$2} /^CFG_CODEC=/{c=$2} /^CFG_CRF=/{q=$2} /^CFG_HW=/{h=$2} END{printf "%sp H.%s CRF:%s HW:%s", r, c, q, h}' "$pfile")
+                        items+=("$pname" "$desc")
+                    done
+                fi
+                if [ ${#items[@]} -eq 0 ]; then
+                    dialog --msgbox "No saved profiles found." 7 45
+                    continue
+                fi
+                local chosen
+                chosen=$(dialog --stdout --title "Load Profile" --menu "Select a profile to load:" 16 65 8 "${items[@]}") || continue
+                if load_profile "$chosen"; then
+                    dialog --msgbox "Loaded profile '$chosen'." 7 45
+                fi
+                ;;
+            2)
+                local pname
+                pname=$(dialog --stdout --inputbox "Enter profile name (letters, numbers, ., _, -):" 9 60 "$ACTIVE_PROFILE") || continue
+                if save_profile "$pname"; then
+                    dialog --msgbox "Saved profile '$pname'." 7 45
+                else
+                    dialog --msgbox "Invalid profile name '$pname'.\nUse only letters, numbers, '.', '_', or '-'." 8 55
+                fi
+                ;;
+            3)
+                local items=()
+                local pfile
+                if [ -d "$PROFILE_DIR" ]; then
+                    for pfile in "$PROFILE_DIR"/*.profile; do
+                        [ -f "$pfile" ] || continue
+                        local pname
+                        pname=$(basename "$pfile" .profile)
+                        items+=("$pname" "Delete this profile")
+                    done
+                fi
+                if [ ${#items[@]} -eq 0 ]; then
+                    dialog --msgbox "No saved profiles to delete." 7 45
+                    continue
+                fi
+                local chosen
+                chosen=$(dialog --stdout --title "Delete Profile" --menu "Select a profile to delete:" 16 60 8 "${items[@]}") || continue
+                if dialog --yesno "Delete profile '$chosen'?" 7 45; then
+                    delete_profile "$chosen"
+                    dialog --msgbox "Deleted profile '$chosen'." 7 45
+                fi
+                ;;
+            0) return ;;
+        esac
+    done
+}
+
 # --- 6. INTERACTIVE MENU SYSTEM ---
 
 show_menu() {
@@ -322,14 +521,16 @@ show_menu() {
         local lbl_html="No"
         [ "$CFG_HTML" == "true" ] && lbl_html="Yes"
 
+        local lbl_profile="${ACTIVE_PROFILE:-None}"
+
         local choice
         choice=$(dialog --stdout --clear --backtitle "ViCo - Video Compressor" \
             --title "Main Menu" \
             --default-item "$selection" \
-            --menu "Target: $CFG_DIR" 22 70 12 \
+            --menu "Target: $CFG_DIR" 23 70 13 \
             "1" "START PROCESSING" \
             "2" "Directory Select" \
-            "3" "Resolution [$CFG_RES]" \
+            "3" "Max Resolution [${CFG_RES}p]" \
             "4" "Codec [H.$CFG_CODEC]" \
             "5" "Quality CRF [$CFG_CRF]" \
             "6" "Audio [$lbl_audio]" \
@@ -337,6 +538,7 @@ show_menu() {
             "8" "Recursion [$lbl_rec]" \
             "9" "Subtitles [$lbl_subs]" \
             "10" "HTML Report [$lbl_html]" \
+            "11" "Profiles [$lbl_profile]" \
             "0" "Exit") || exit 0
 
         selection="$choice"
@@ -355,32 +557,51 @@ show_menu() {
                 fi
                 ;;
             3)
-                CFG_RES=$(dialog --stdout --radiolist "Vertical Resolution" 15 50 5 \
-                    "480" "480p (SD)" off \
-                    "720" "720p (HD)" off \
-                    "1080" "1080p (FHD)" on \
-                    "2160" "2160p (4K)" off)
-                [ -z "$CFG_RES" ] && CFG_RES="1080"
+                local s480="off" s720="off" s1080="off" s2160="off"
+                case "$CFG_RES" in
+                    480) s480="on" ;;
+                    720) s720="on" ;;
+                    2160) s2160="on" ;;
+                    *) s1080="on" ;;
+                esac
+                local res_sel
+                res_sel=$(dialog --stdout --radiolist "Max Vertical Resolution (never upscales)" 15 55 5 \
+                    "480" "480p (SD)" "$s480" \
+                    "720" "720p (HD)" "$s720" \
+                    "1080" "1080p (FHD)" "$s1080" \
+                    "2160" "2160p (4K)" "$s2160")
+                [ -n "$res_sel" ] && CFG_RES="$res_sel"
                 ;;
             4)
-                CFG_CODEC=$(dialog --stdout --radiolist "Video Codec" 15 50 5 \
-                    "264" "H.264 (AVC)" on \
-                    "265" "H.265 (HEVC)" off)
-                [ -z "$CFG_CODEC" ] && CFG_CODEC="264"
+                local s264="off" s265="off"
+                [ "$CFG_CODEC" == "265" ] && s265="on" || s264="on"
+                local codec_sel
+                codec_sel=$(dialog --stdout --radiolist "Video Codec" 15 50 5 \
+                    "264" "H.264 (AVC)" "$s264" \
+                    "265" "H.265 (HEVC)" "$s265")
+                [ -n "$codec_sel" ] && CFG_CODEC="$codec_sel"
                 ;;
             5)
-                CFG_CRF=$(dialog --stdout --inputbox "CRF Value (18-28).\nLower = Better Quality, Larger File." 10 60 "$CFG_CRF")
+                local crf_sel
+                crf_sel=$(dialog --stdout --inputbox "CRF Value (18-28).\nLower = Better Quality, Larger File." 10 60 "$CFG_CRF")
+                [ -n "$crf_sel" ] && CFG_CRF="$crf_sel"
                 ;;
             6)
-                local aud_res=$(dialog --stdout --radiolist "Audio Strategy" 15 60 5 \
-                    "copy" "Copy Streams (Best Quality)" on \
-                    "downmix" "Downmix to Stereo AAC" off)
+                local scopy="off" sdown="off"
+                [ "$CFG_AUDIO" == "downmix" ] && sdown="on" || scopy="on"
+                local aud_res
+                aud_res=$(dialog --stdout --radiolist "Audio Strategy" 15 60 5 \
+                    "copy" "Copy Streams (Best Quality)" "$scopy" \
+                    "downmix" "Downmix to Stereo AAC" "$sdown")
                 [ -n "$aud_res" ] && CFG_AUDIO="$aud_res"
                 ;;
             7)
-                local hw_res=$(dialog --stdout --radiolist "Hardware Acceleration" 15 60 5 \
-                    "auto" "Auto-Detect Best" on \
-                    "cpu" "Force CPU" off)
+                local sauto="off" scpu="off"
+                [ "$CFG_HW" == "cpu" ] && scpu="on" || sauto="on"
+                local hw_res
+                hw_res=$(dialog --stdout --radiolist "Hardware Acceleration" 15 60 5 \
+                    "auto" "Auto-Detect Best" "$sauto" \
+                    "cpu" "Force CPU" "$scpu")
                 [ -n "$hw_res" ] && CFG_HW="$hw_res"
                 ;;
             8)
@@ -392,6 +613,9 @@ show_menu() {
             10)
                 [ "$CFG_HTML" == "true" ] && CFG_HTML="false" || CFG_HTML="true"
                 ;;
+            11)
+                manage_profiles_menu
+                ;;
             0) clear; exit 0 ;;
         esac
     done
@@ -399,6 +623,49 @@ show_menu() {
 }
 
 # --- 7. CORE PROCESSING ENGINE ---
+
+format_bytes() {
+    local bytes="$1"
+    local sign=""
+    if [ "$bytes" -lt 0 ]; then
+        sign="-"
+        bytes=$(( -bytes ))
+    fi
+    if command -v numfmt >/dev/null 2>&1; then
+        echo "${sign}$(numfmt --to=iec-i --suffix=B "$bytes")"
+    else
+        awk -v b="$bytes" -v s="$sign" 'BEGIN {
+            if (b >= 1073741824) printf "%s%.2fGiB", s, b/1073741824;
+            else if (b >= 1048576) printf "%s%.2fMiB", s, b/1048576;
+            else if (b >= 1024) printf "%s%.1fKiB", s, b/1024;
+            else printf "%s%dB", s, b;
+        }'
+    fi
+}
+
+format_duration() {
+    local dur="$1"
+    printf "%02d:%02d:%02d" $((dur/3600)) $(((dur%3600)/60)) $((dur%60))
+}
+
+print_ongoing_stats() {
+    local elapsed=$((SECONDS - STATS_START))
+    local elapsed_str
+    elapsed_str=$(format_duration "$elapsed")
+    local saved_str
+    saved_str=$(format_bytes "$TOTAL_BYTES_SAVED")
+    local pct_str=""
+    if [ "$TOTAL_BYTES_BEFORE" -gt 0 ]; then
+        local total_pct
+        total_pct=$(awk "BEGIN {printf \"%.1f\", ($TOTAL_BYTES_SAVED / $TOTAL_BYTES_BEFORE) * 100}")
+        pct_str=" (${total_pct}%)"
+    fi
+    local progress="${STATS_TOTAL}"
+    if [ "$STATS_QUEUE_TOTAL" -gt 0 ]; then
+        progress="${STATS_TOTAL}/${STATS_QUEUE_TOTAL}"
+    fi
+    echo "  [Stats ${progress}] Encoded: ${STATS_ENCODED} | Skipped: ${STATS_SKIPPED} | Failed: ${STATS_FAILED} | Elapsed: ${elapsed_str} | Space Saved: ${saved_str}${pct_str}"
+}
 
 process_video_file() {
     local input_file="$1"
@@ -424,7 +691,11 @@ process_video_file() {
         final_file="$dirname/${name_no_ext}_optimized.mp4"
     fi
 
-    echo "[$STATS_TOTAL] $basename"
+    if [ "$STATS_QUEUE_TOTAL" -gt 0 ]; then
+        echo "[$STATS_TOTAL/$STATS_QUEUE_TOTAL] $basename"
+    else
+        echo "[$STATS_TOTAL] $basename"
+    fi
 
     # 1. Validation
     if ! ffprobe -v error -select_streams v:0 -show_entries stream=codec_type "$input_file" < /dev/null 2>/dev/null | grep -q "video"; then
@@ -434,16 +705,24 @@ process_video_file() {
 
     local start_size=$(stat -c%s "$input_file")
 
-    # 1b. Probe resolution - skip if already within target parameters (+/-10%)
+    # 1b. Probe resolution - skip if already within target parameters (+/-10%),
+    #     and never upscale when source resolution is lower than CFG_RES.
     local probe_h
     probe_h=$(ffprobe -v error -select_streams v:0 -show_entries stream=height -of default=noprint_wrappers=1:nokey=1 "$input_file" < /dev/null 2>/dev/null)
     local target_h="$CFG_RES"
-    if [ -n "$probe_h" ] && [ -n "$target_h" ]; then
+    local effective_h="$CFG_RES"
+    if [[ "$probe_h" =~ ^[0-9]+$ ]] && [[ "$target_h" =~ ^[0-9]+$ ]]; then
         # Skip when the current height is within 10% of the configured resolution
         if awk "BEGIN { exit !(($probe_h >= 0.90 * $target_h) && ($probe_h <= 1.10 * $target_h)) }"; then
             echo "    > Within required parameters: ${probe_h}p is within 10% of target ${target_h}p. Skipping."
             STATS_SKIPPED=$((STATS_SKIPPED + 1))
+            print_ongoing_stats
             return
+        fi
+        # Never upscale: if source height is below configured target, encode at source height
+        if [ "$probe_h" -lt "$target_h" ] && [ "$probe_h" -ge 2 ]; then
+            effective_h=$(( probe_h - (probe_h % 2) ))
+            echo "    > Source (${probe_h}p) is lower than target (${target_h}p); converting at ${effective_h}p (no upscaling)."
         fi
     fi
 
@@ -467,7 +746,7 @@ process_video_file() {
     cmd_args+=("-y" "-nostdin" "-v" "error" "-stats")
 
     # --- Hardware Setup ---
-    local scale_filter="scale=-2:$CFG_RES"
+    local scale_filter="scale=-2:${effective_h}"
 
     if [ "$CFG_HW" == "nvenc" ]; then
         cmd_args+=("-hwaccel" "cuda" "-hwaccel_output_format" "cuda")
@@ -529,9 +808,19 @@ process_video_file() {
     
     local log_file=$(mktemp)
     
-    # Execute with detected LIBVA_DRIVER_NAME when needed (QSV / VAAPI)
+    # Execute with detected LIBVA_DRIVER_NAME when needed (QSV / VAAPI).
+    # Unless --debug is enabled, set LIBVA_MESSAGING_LEVEL=1 to suppress
+    # noisy 'libva info:' lines while still keeping libva errors visible.
+    local run_env=()
     if [ -n "$HW_LIBVA_DRIVER" ]; then
-        env "LIBVA_DRIVER_NAME=$HW_LIBVA_DRIVER" "${full_cmd[@]}" 2>&1 | tee "$log_file"
+        run_env+=("LIBVA_DRIVER_NAME=$HW_LIBVA_DRIVER")
+    fi
+    if [ "$CFG_DEBUG" != "true" ]; then
+        run_env+=("LIBVA_MESSAGING_LEVEL=1")
+    fi
+
+    if [ ${#run_env[@]} -gt 0 ]; then
+        env "${run_env[@]}" "${full_cmd[@]}" 2>&1 | tee "$log_file"
     else
         "${full_cmd[@]}" 2>&1 | tee "$log_file"
     fi
@@ -561,6 +850,7 @@ process_video_file() {
 
     if [ $ret -eq 0 ] && [ -s "$temp_file" ]; then
         local end_size=$(stat -c%s "$temp_file")
+        local bytes_saved=$((start_size - end_size))
         
         # Replace/Move
         mv "$temp_file" "$final_file"
@@ -570,25 +860,37 @@ process_video_file() {
             rm "$input_file"
         fi
 
+        # Update running totals
+        STATS_ENCODED=$((STATS_ENCODED + 1))
+        TOTAL_BYTES_BEFORE=$((TOTAL_BYTES_BEFORE + start_size))
+        TOTAL_BYTES_AFTER=$((TOTAL_BYTES_AFTER + end_size))
+        TOTAL_BYTES_SAVED=$((TOTAL_BYTES_SAVED + bytes_saved))
+
         # Calc percentage
         local pct=0
         if [ $start_size -gt 0 ]; then
              pct=$(awk "BEGIN {printf \"%.2f\", (($start_size - $end_size) / $start_size) * 100}")
         fi
+
+        local h_s h_e h_saved
+        h_s=$(format_bytes "$start_size")
+        h_e=$(format_bytes "$end_size")
+        h_saved=$(format_bytes "$bytes_saved")
         
-        echo "    > Done. Saved: $pct% ($fps fps)"
+        echo "    > Done: $h_s -> $h_e | Saved: $h_saved ($pct%) | $fps fps"
+        print_ongoing_stats
         
         if [ "$CFG_HTML" == "true" ]; then
-             local h_s=$(numfmt --to=iec-i --suffix=B $start_size)
-             local h_e=$(numfmt --to=iec-i --suffix=B $end_size)
              REPORT_DATA+=("<tr><td>$basename</td><td>$h_s</td><td>$h_e</td><td class='good'>$pct%</td><td>$fps</td><td>OK</td></tr>")
-             TOTAL_BYTES_SAVED=$((TOTAL_BYTES_SAVED + (start_size - end_size)))
         fi
     else
         echo "    > Failed."
+        STATS_FAILED=$((STATS_FAILED + 1))
         [ -f "$temp_file" ] && rm "$temp_file"
+        print_ongoing_stats
         if [ "$CFG_HTML" == "true" ]; then
-             local h_s=$(numfmt --to=iec-i --suffix=B $start_size)
+             local h_s
+             h_s=$(format_bytes "$start_size")
              REPORT_DATA+=("<tr><td>$basename</td><td>$h_s</td><td>-</td><td>-</td><td>-</td><td class='bad'>Error</td></tr>")
         fi
     fi
@@ -605,14 +907,23 @@ run_batch() {
 
     # Detect HW
     detect_hardware
-    echo "Target: $CFG_DIR"
-    if [ -n "$HW_DEVICE" ]; then
-        echo "HW:     $CFG_HW (device=$HW_DEVICE${HW_QSV_MODE:+, mode=$HW_QSV_MODE}${HW_LIBVA_DRIVER:+, driver=$HW_LIBVA_DRIVER})"
-    else
-        echo "HW:     $CFG_HW"
+    if [ "$CFG_DEBUG" == "true" ]; then
+        echo "Target: $CFG_DIR"
+        if [ -n "$HW_DEVICE" ]; then
+            echo "HW:     $CFG_HW (device=$HW_DEVICE${HW_QSV_MODE:+, mode=$HW_QSV_MODE}${HW_LIBVA_DRIVER:+, driver=$HW_LIBVA_DRIVER})"
+        else
+            echo "HW:     $CFG_HW"
+        fi
     fi
     
     STATS_START=$SECONDS
+    STATS_QUEUE_TOTAL=0
+    STATS_TOTAL=0
+    STATS_ENCODED=0
+    STATS_SKIPPED=0
+    STATS_FAILED=0
+    TOTAL_BYTES_BEFORE=0
+    TOTAL_BYTES_AFTER=0
     TOTAL_BYTES_SAVED=0
     
     # HTML Header
@@ -631,6 +942,15 @@ EOF
     local find_args=("$CFG_DIR" -type f \( -iname "*.mp4" -o -iname "*.mkv" -o -iname "*.mov" -o -iname "*.avi" \))
     if [ "$CFG_RECURSIVE" == "false" ]; then find_args+=(-maxdepth 1); fi
 
+    # Pre-count files to show progress (X/N) in ongoing stats
+    local f
+    while IFS= read -r -d '' -u 8 f; do
+        if [[ "$f" == *"_optimized.mp4" ]] || [[ "$f" == *".temp_vico.mp4" ]]; then continue; fi
+        STATS_QUEUE_TOTAL=$((STATS_QUEUE_TOTAL + 1))
+    done 8< <(find "${find_args[@]}" -print0)
+    echo "Queued: $STATS_QUEUE_TOTAL video file(s)"
+    echo ""
+
     # Loop safely using FD 9
     while IFS= read -r -d '' -u 9 f; do
         local prev_report_len=${#REPORT_DATA[@]}
@@ -644,28 +964,36 @@ EOF
     done 9< <(find "${find_args[@]}" -print0)
 
     # Finalize HTML
+    local mb gb
+    mb=$(awk "BEGIN {printf \"%.2f\", $TOTAL_BYTES_SAVED / 1048576}")
+    gb=$(awk "BEGIN {printf \"%.2f\", $TOTAL_BYTES_SAVED / 1073741824}")
     if [ "$CFG_HTML" == "true" ]; then
-        local mb=$(awk "BEGIN {printf \"%.2f\", $TOTAL_BYTES_SAVED / 1048576}")
-        local gb=$(awk "BEGIN {printf \"%.2f\", $TOTAL_BYTES_SAVED / 1073741824}")
         echo "</table><div style='margin-top:20px;padding:10px;background:#e0e0e0'><b>Total Saved:</b> $mb MB ($gb GB)</div></body></html>" >> "$r_path"
         # Remove refresh
         sed -i '/http-equiv="refresh"/d' "$r_path"
     fi
 
     local duration=$((SECONDS - STATS_START))
-    local h=$((duration/3600))
-    local m=$(( (duration%3600)/60 ))
-    local s=$((duration%60))
+    local dur_str h_before h_after h_saved total_pct
+    dur_str=$(format_duration "$duration")
+    h_before=$(format_bytes "$TOTAL_BYTES_BEFORE")
+    h_after=$(format_bytes "$TOTAL_BYTES_AFTER")
+    h_saved=$(format_bytes "$TOTAL_BYTES_SAVED")
+    total_pct="0.00"
+    if [ "$TOTAL_BYTES_BEFORE" -gt 0 ]; then
+        total_pct=$(awk "BEGIN {printf \"%.2f\", ($TOTAL_BYTES_SAVED / $TOTAL_BYTES_BEFORE) * 100}")
+    fi
     
     echo ""
     echo "========================================"
     echo " Finished."
-    printf " Files:    %d\n" "$STATS_TOTAL"
-    if [ "$STATS_SKIPPED" -gt 0 ]; then
-        printf " Skipped:  %d (already within target parameters)\n" "$STATS_SKIPPED"
+    printf " Files:       %d (Encoded: %d, Skipped: %d, Failed: %d)\n" "$STATS_TOTAL" "$STATS_ENCODED" "$STATS_SKIPPED" "$STATS_FAILED"
+    if [ "$STATS_ENCODED" -gt 0 ]; then
+        printf " Size:        %s -> %s\n" "$h_before" "$h_after"
+        printf " Space Saved: %s (%s MB / %s GB, %s%%)\n" "$h_saved" "$mb" "$gb" "$total_pct"
     fi
-    printf " Time:     %02d:%02d:%02d\n" $h $m $s
-    if [ "$CFG_HTML" == "true" ]; then echo " Report:   $r_path"; fi
+    printf " Time:        %s\n" "$dur_str"
+    if [ "$CFG_HTML" == "true" ]; then echo " Report:      $r_path"; fi
     echo "========================================"
 }
 
@@ -675,6 +1003,8 @@ check_dependencies
 
 # Arg Parsing
 FORCE_MENU=false
+SAVE_PROFILE_NAME=""
+HAS_TARGET_DIR=false
 if [ $# -eq 0 ]; then FORCE_MENU=true; fi
 
 while [[ $# -gt 0 ]]; do
@@ -682,19 +1012,46 @@ while [[ $# -gt 0 ]]; do
         -h|--help) usage ;;
         --menu) FORCE_MENU=true; shift ;;
         -r|--res) CFG_RES="$2"; shift 2 ;;
+        -c|--codec) CFG_CODEC="$2"; shift 2 ;;
         --no-hw) CFG_HW="cpu"; shift ;;
         --downmix) CFG_AUDIO="downmix"; shift ;;
         --no-recursive) CFG_RECURSIVE="false"; shift ;;
         --html) CFG_HTML="true"; shift ;;
+        --debug) CFG_DEBUG="true"; shift ;;
         -k|--keep) CFG_OVERWRITE="false"; shift ;;
         -s|--subs) CFG_SUBS="true"; shift ;;
+        -p|--profile)
+            load_profile "$2" || exit 1
+            shift 2
+            ;;
+        --save-profile)
+            SAVE_PROFILE_NAME="$2"
+            shift 2
+            ;;
+        --list-profiles)
+            list_profiles
+            exit 0
+            ;;
+        --delete-profile)
+            delete_profile "$2" || exit 1
+            echo "Deleted profile '$2'."
+            exit 0
+            ;;
         *) 
-           if [ -d "$1" ]; then CFG_DIR=$(realpath "$1"); shift
+           if [ -d "$1" ]; then CFG_DIR=$(realpath "$1"); HAS_TARGET_DIR=true; shift
            elif [[ "$1" =~ ^[0-9]+$ ]]; then CFG_CRF="$1"; shift
            else shift; fi 
            ;;
     esac
 done
+
+if [ -n "$SAVE_PROFILE_NAME" ]; then
+    save_profile "$SAVE_PROFILE_NAME" || exit 1
+    echo "Saved profile '$SAVE_PROFILE_NAME' to $PROFILE_DIR/${SAVE_PROFILE_NAME}.profile"
+    if [ "$HAS_TARGET_DIR" == "false" ] && [ "$FORCE_MENU" == "false" ]; then
+        exit 0
+    fi
+fi
 
 if [ "$FORCE_MENU" == "true" ]; then
     show_menu

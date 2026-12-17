@@ -51,11 +51,17 @@ You can bypass the menu by providing flags or a directory argument.
 | `--menu` | Force launch of the interactive configuration menu. |
 | `-k`, `--keep` | **Keep Mode:** Do NOT overwrite original files. Saves as `_optimized.mp4`. |
 | `-s`, `--subs` | **Subtitles:** Download subtitles matching system language. |
-| `-r`, `--res VAL` | **Resolution:** Target vertical resolution (720, 1080, 2160). |
+| `-r`, `--res VAL` | **Max Resolution:** Target vertical resolution (480, 720, 1080, 2160). Never upscales if source is lower. |
+| `-c`, `--codec VAL` | **Codec:** Video codec (`264` for H.264, `265` for H.265). |
 | `--no-hw` | **Force Software:** Disable hardware acceleration. |
 | `--downmix` | **Downmix Audio:** Re-encode audio to Stereo AAC (Default is Copy). |
 | `--no-recursive` | **Flat Scan:** Process only the target folder, ignoring subdirectories. |
 | `--html` | **Report:** Generate `vico_report.html` with live stats. |
+| `--debug` | **Debug Output:** Show `Target:`, `HW:` device details, and `libva info:` messages. |
+| `-p`, `--profile NAME` | **Load Profile:** Load a saved settings profile. |
+| `--save-profile NAME` | **Save Profile:** Save current settings as a named profile. |
+| `--list-profiles` | **List Profiles:** Display all saved profiles. |
+| `--delete-profile NAME` | **Delete Profile:** Remove a saved profile. |
 
 ### Examples
 
