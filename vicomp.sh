@@ -99,8 +99,8 @@ probe_hardware() {
 
     case "$hw" in
         nvenc)
-            cmd=(timeout 15s ffmpeg -hide_banner -v error -hwaccel cuda -hwaccel_output_format cuda
-                 -f lavfi -i "testsrc2=size=64x64:rate=1" -frames:v 1
+            cmd=(timeout 15s ffmpeg -hide_banner -nostdin -v warning -hwaccel cuda -hwaccel_output_format cuda
+                 -f lavfi -i "testsrc2=size=320x240:rate=25" -frames:v 1
                  -c:v "$v_enc" -f null -)
             ;;
         qsv)
@@ -110,9 +110,9 @@ probe_hardware() {
             else
                 init_args=(-init_hw_device "vaapi=va:$dev" -init_hw_device "qsv=hw@va" -filter_hw_device "hw")
             fi
-            cmd=(timeout 15s ffmpeg -hide_banner -v error
+            cmd=(timeout 15s ffmpeg -hide_banner -nostdin -v warning
                  "${init_args[@]}"
-                 -f lavfi -i "testsrc2=size=64x64:rate=1" -frames:v 1
+                 -f lavfi -i "testsrc2=size=320x240:rate=25" -frames:v 1
                  -vf "format=nv12,hwupload=extra_hw_frames=64,format=qsv"
                  -c:v "$v_enc" -f null -)
             if [ -n "$driver" ]; then
@@ -120,8 +120,8 @@ probe_hardware() {
             fi
             ;;
         vaapi)
-            cmd=(timeout 15s ffmpeg -hide_banner -v error -vaapi_device "$dev"
-                 -f lavfi -i "testsrc2=size=64x64:rate=1" -frames:v 1
+            cmd=(timeout 15s ffmpeg -hide_banner -nostdin -v warning -vaapi_device "$dev"
+                 -f lavfi -i "testsrc2=size=320x240:rate=25" -frames:v 1
                  -vf "format=nv12,hwupload" -c:v "$v_enc" -f null -)
             if [ -n "$driver" ]; then
                 cmd=(env "LIBVA_DRIVER_NAME=$driver" "${cmd[@]}")
@@ -133,8 +133,21 @@ probe_hardware() {
             ;;
     esac
 
-    HW_PROBE_LAST_ERR=$("${cmd[@]}" 2>&1 >/dev/null)
-    return $?
+    local out rc
+    out=$("${cmd[@]}" 2>&1 >/dev/null)
+    rc=$?
+    if [ $rc -ne 0 ]; then
+        if [ $rc -eq 124 ]; then
+            HW_PROBE_LAST_ERR="${out:+$out | }timed out after 15s (exit 124)"
+        elif [ -n "$out" ]; then
+            HW_PROBE_LAST_ERR="$out (exit $rc)"
+        else
+            HW_PROBE_LAST_ERR="exit code $rc"
+        fi
+    else
+        HW_PROBE_LAST_ERR=""
+    fi
+    return $rc
 }
 
 detect_hardware() {
