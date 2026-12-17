@@ -54,6 +54,7 @@ You can bypass the menu by providing flags or a directory argument.
 | `-r`, `--res VAL` | **Max Resolution:** Target vertical resolution (480, 720, 1080, 2160). Never upscales if source is lower. |
 | `-c`, `--codec VAL` | **Codec:** Video codec (`264` for H.264, `265` for H.265). |
 | `--no-hw` | **Force Software:** Disable hardware acceleration. |
+| `--reprobe-hw` | **Re-probe Hardware:** Ignore cached hardware config (`~/.config/vico/hw_cache_h*.conf`) and re-detect. |
 | `--downmix` | **Downmix Audio:** Re-encode audio to Stereo AAC (Default is Copy). |
 | `--no-recursive` | **Flat Scan:** Process only the target folder, ignoring subdirectories. |
 | `--html` | **Report:** Generate `vico_report.html` with live stats. |

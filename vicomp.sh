@@ -36,6 +36,7 @@ CFG_OVERWRITE="true"   # 'true' or 'false'
 CFG_RECURSIVE="true"   # 'true' or 'false'
 CFG_HTML="false"       # 'true' or 'false'
 CFG_DEBUG="false"      # 'true' or 'false'
+CFG_REPROBE_HW="false" # 'true' or 'false'
 
 # Internal Global Variables
 STATS_QUEUE_TOTAL=0
@@ -54,6 +55,7 @@ HW_LIBVA_DRIVER=""
 HW_QSV_MODE=""
 HW_PROBE_LAST_ERR=""
 PROFILE_DIR="${VICO_PROFILE_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/vico/profiles}"
+HW_CACHE_DIR="${VICO_HW_CACHE_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/vico}"
 ACTIVE_PROFILE=""
 
 # --- 3. CLEANUP & TRAPS ---
@@ -73,6 +75,55 @@ cleanup_exit() {
 trap cleanup_exit SIGINT SIGTERM
 
 # --- 4. HARDWARE DETECTION ENGINE ---
+
+get_hw_cache_file() {
+    echo "${HW_CACHE_DIR}/hw_cache_h${CFG_CODEC}.conf"
+}
+
+save_hw_cache() {
+    local cache_file
+    cache_file=$(get_hw_cache_file)
+    mkdir -p "$HW_CACHE_DIR" 2>/dev/null || return 1
+    cat <<EOF > "$cache_file"
+CFG_HW=$CFG_HW
+HW_DEVICE=$HW_DEVICE
+HW_LIBVA_DRIVER=$HW_LIBVA_DRIVER
+HW_QSV_MODE=$HW_QSV_MODE
+EOF
+}
+
+load_hw_cache() {
+    local cache_file
+    cache_file=$(get_hw_cache_file)
+    [ -f "$cache_file" ] || return 1
+
+    local c_hw="" c_dev="" c_drv="" c_qmode=""
+    local key val
+    while IFS='=' read -r key val; do
+        case "$key" in
+            CFG_HW)          c_hw="$val" ;;
+            HW_DEVICE)       c_dev="$val" ;;
+            HW_LIBVA_DRIVER) c_drv="$val" ;;
+            HW_QSV_MODE)     c_qmode="$val" ;;
+        esac
+    done < "$cache_file"
+
+    case "$c_hw" in
+        nvenc|qsv|vaapi) ;;
+        *) return 1 ;;
+    esac
+
+    # If a DRM device path was cached, ensure it still exists
+    if [ -n "$c_dev" ] && [ ! -e "$c_dev" ]; then
+        return 1
+    fi
+
+    CFG_HW="$c_hw"
+    HW_DEVICE="$c_dev"
+    HW_LIBVA_DRIVER="$c_drv"
+    HW_QSV_MODE="$c_qmode"
+    return 0
+}
 
 # Return the FFmpeg video encoder name for a given hardware backend and CFG_CODEC
 get_hw_encoder_name() {
@@ -163,6 +214,16 @@ detect_hardware() {
     # If manually set to CPU (--no-hw or Force CPU in menu), skip hardware detection
     if [ "$CFG_HW" == "cpu" ]; then return; fi
 
+    # Reuse cached hardware config if present (skip probing for fast startup)
+    if [ "$CFG_HW" == "auto" ] && [ "$CFG_REPROBE_HW" != "true" ]; then
+        if load_hw_cache; then
+            if [ "$CFG_DEBUG" == "true" ]; then
+                echo "Loaded cached HW config: $(get_hw_cache_file)"
+            fi
+            return
+        fi
+    fi
+
     local ffmpeg_encoders
     ffmpeg_encoders=$(ffmpeg -hide_banner -encoders 2>/dev/null)
 
@@ -203,6 +264,7 @@ detect_hardware() {
                 HW_DEVICE=""
                 HW_LIBVA_DRIVER=""
                 HW_QSV_MODE=""
+                save_hw_cache
                 return
             fi
             probe_errors+=("  [nvenc] ${HW_PROBE_LAST_ERR:-probe failed}")
@@ -220,6 +282,7 @@ detect_hardware() {
                             HW_DEVICE="$dev"
                             HW_LIBVA_DRIVER="$drv"
                             HW_QSV_MODE="$qmode"
+                            save_hw_cache
                             return
                         fi
                         local drv_lbl="${drv:-auto}"
@@ -240,6 +303,7 @@ detect_hardware() {
                         HW_DEVICE="$dev"
                         HW_LIBVA_DRIVER="$drv"
                         HW_QSV_MODE=""
+                        save_hw_cache
                         return
                     fi
                     local drv_lbl="${drv:-auto}"
@@ -318,6 +382,7 @@ Flags:
   -r, --res VAL             Max vertical resolution (480, 720, 1080, 2160; never upscales)
   -c, --codec VAL           Video codec: 264 (H.264) or 265 (H.265)
   --no-hw                   Force software CPU encoding
+  --reprobe-hw              Ignore cached hardware config and re-probe encoders
   --downmix                 Downmix audio to Stereo AAC (default: copy)
   --no-recursive            Process only the target folder
   --html                    Generate live HTML report (vico_report.html)
@@ -831,6 +896,8 @@ process_video_file() {
     # If ffmpeg failed while a hardware encoder was in use, the detected
     # hardware is unusable: stop the whole process and show the full error.
     if [ $ret -ne 0 ] && [ "$CFG_HW" != "cpu" ]; then
+        # Clear cached hardware config so the next run re-probes
+        rm -f "$(get_hw_cache_file)"
         echo ""
         echo "!!! Error using detected hardware ('$CFG_HW'). Stopping process. !!!"
         echo "--- Full error output ---"
@@ -907,6 +974,11 @@ run_batch() {
 
     # Detect HW
     detect_hardware
+    if [ "$CFG_HW" == "cpu" ]; then
+        echo "Encoding: CPU (software)"
+    else
+        echo "Encoding: GPU ($CFG_HW)"
+    fi
     if [ "$CFG_DEBUG" == "true" ]; then
         echo "Target: $CFG_DIR"
         if [ -n "$HW_DEVICE" ]; then
@@ -1014,6 +1086,7 @@ while [[ $# -gt 0 ]]; do
         -r|--res) CFG_RES="$2"; shift 2 ;;
         -c|--codec) CFG_CODEC="$2"; shift 2 ;;
         --no-hw) CFG_HW="cpu"; shift ;;
+        --reprobe-hw) CFG_REPROBE_HW="true"; shift ;;
         --downmix) CFG_AUDIO="downmix"; shift ;;
         --no-recursive) CFG_RECURSIVE="false"; shift ;;
         --html) CFG_HTML="true"; shift ;;
